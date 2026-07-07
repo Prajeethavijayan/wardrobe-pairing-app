@@ -47,6 +47,7 @@ class WardrobeItem:
     category: str
     fit: str
     length: str
+    sleeve_length: str
     color_name: str
     rgb: tuple[int, int, int]
     image_path: str
@@ -142,11 +143,60 @@ def occasion_score(top: WardrobeItem, bottom: WardrobeItem, occasion: str) -> tu
     return min(14, hits * 5), f"{occasion} cues"
 
 
+def outfit_key(top: WardrobeItem, bottom: WardrobeItem) -> str:
+    return f"{top.id}::{bottom.id}"
+
+
+def style_keys(top: WardrobeItem, bottom: WardrobeItem) -> list[str]:
+    return [
+        f"top_fit:{top.fit}",
+        f"top_length:{top.length}",
+        f"top_sleeve:{top.sleeve_length}",
+        f"top_color:{top.color_name}",
+        f"bottom_category:{bottom.category}",
+        f"bottom_fit:{bottom.fit}",
+        f"bottom_length:{bottom.length}",
+        f"bottom_color:{bottom.color_name}",
+        f"silhouette:{top.length}:{top.fit}:{bottom.length}:{bottom.fit}",
+        f"color_pair:{top.color_name}:{bottom.color_name}",
+    ]
+
+
+def average_rating(entry: dict) -> float:
+    count = entry.get("count", 0)
+    if not count:
+        return 0
+    return entry.get("score", 0) / count
+
+
+def preference_score(top: WardrobeItem, bottom: WardrobeItem, feedback: dict | None) -> tuple[int, str | None]:
+    if not feedback:
+        return 0, None
+
+    pair_entry = feedback.get("pairs", {}).get(outfit_key(top, bottom), {})
+    pair_score = int(round(average_rating(pair_entry) * 10))
+
+    style_total = 0
+    for key in style_keys(top, bottom):
+        style_entry = feedback.get("styles", {}).get(key, {})
+        style_total += average_rating(style_entry)
+    style_score = max(-18, min(18, int(round(style_total * 2))))
+
+    total = pair_score + style_score
+    if total > 0:
+        return total, "boosted by your saved outfit ratings"
+    if total < 0:
+        return total, "lowered by your saved outfit ratings"
+    return 0, None
+
+
 def recommend_outfits(
     items: Iterable[WardrobeItem],
     body_profile: str = "thin",
     occasion: str = "casual",
     limit: int = 8,
+    offset: int = 0,
+    feedback: dict | None = None,
 ) -> list[dict]:
     tops = [item for item in items if item.category in {"top"}]
     bottoms = [item for item in items if item.category in {"bottom", "shorts", "skirt"}]
@@ -158,14 +208,26 @@ def recommend_outfits(
             f_score, f_reason = fit_score(top, bottom, body_profile)
             l_score, l_reason = length_score(top, bottom)
             o_score, o_reason = occasion_score(top, bottom, occasion)
-            total = max(0, c_score + f_score + l_score + o_score)
+            p_score, p_reason = preference_score(top, bottom, feedback)
+            reasons = [c_reason, f_reason, l_reason, o_reason]
+            if p_reason:
+                reasons.append(p_reason)
+            total = max(0, c_score + f_score + l_score + o_score + p_score)
             recommendations.append(
                 {
                     "score": total,
                     "top": top,
                     "bottom": bottom,
-                    "reasons": [c_reason, f_reason, l_reason, o_reason],
+                    "reasons": reasons,
                 }
             )
 
-    return sorted(recommendations, key=lambda row: row["score"], reverse=True)[:limit]
+    ranked = sorted(recommendations, key=lambda row: row["score"], reverse=True)
+    if not ranked:
+        return []
+
+    start = offset % len(ranked)
+    end = start + limit
+    if end <= len(ranked):
+        return ranked[start:end]
+    return ranked[start:] + ranked[: end - len(ranked)]

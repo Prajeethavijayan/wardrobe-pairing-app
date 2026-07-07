@@ -11,13 +11,14 @@ import pandas as pd
 import streamlit as st
 
 from image_utils import dominant_rgb, save_upload
-from style_rules import WardrobeItem, closest_color_name, recommend_outfits
+from style_rules import WardrobeItem, closest_color_name, outfit_key, recommend_outfits, style_keys
 
 
 APP_DIR = Path(__file__).parent
 DATA_DIR = APP_DIR / "data"
 UPLOAD_DIR = DATA_DIR / "uploads"
 CATALOG_PATH = DATA_DIR / "wardrobe.json"
+FEEDBACK_PATH = DATA_DIR / "feedback.json"
 
 CATEGORIES = ["top", "bottom", "shorts", "skirt", "jacket", "dress", "shoes", "accessory"]
 TOP_CATEGORIES = {"top"}
@@ -26,6 +27,7 @@ OUTERWEAR_CATEGORIES = {"jacket"}
 EXTRA_CATEGORIES = {"dress", "shoes", "accessory"}
 FITS = ["fitted", "structured", "relaxed", "oversized", "straight", "wide-leg", "pleated", "skinny", "tight", "regular"]
 LENGTHS = ["regular", "cropped", "short", "hip-length", "longline", "tunic", "ankle", "full-length"]
+SLEEVE_LENGTHS = ["not applicable", "sleeveless", "cap sleeve", "short sleeve", "half sleeve", "three-quarter sleeve", "long sleeve"]
 OCCASIONS = ["casual", "work", "evening"]
 PLANNER_CATEGORY_ALIASES = {
     "top": "top",
@@ -79,6 +81,53 @@ def save_catalog(items: list[dict]) -> None:
     CATALOG_PATH.write_text(json.dumps(items, indent=2))
 
 
+def load_feedback() -> dict:
+    if not FEEDBACK_PATH.exists():
+        return {"pairs": {}, "styles": {}}
+    feedback = json.loads(FEEDBACK_PATH.read_text())
+    feedback.setdefault("pairs", {})
+    feedback.setdefault("styles", {})
+    return feedback
+
+
+def save_feedback(feedback: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    FEEDBACK_PATH.write_text(json.dumps(feedback, indent=2))
+
+
+def add_rating(entry: dict, value: int) -> None:
+    entry["score"] = entry.get("score", 0) + value
+    entry["count"] = entry.get("count", 0) + 1
+
+
+def rate_outfit(top: WardrobeItem, bottom: WardrobeItem, value: int) -> None:
+    feedback = load_feedback()
+    pair_key = outfit_key(top, bottom)
+    add_rating(feedback["pairs"].setdefault(pair_key, {}), value)
+    for style_key in style_keys(top, bottom):
+        add_rating(feedback["styles"].setdefault(style_key, {}), value)
+    feedback["updated_at"] = datetime.now().isoformat(timespec="seconds")
+    save_feedback(feedback)
+
+
+def pair_rating_value(feedback: dict, top: WardrobeItem, bottom: WardrobeItem) -> float:
+    entry = feedback.get("pairs", {}).get(outfit_key(top, bottom), {})
+    count = entry.get("count", 0)
+    if not count:
+        return 0
+    return entry.get("score", 0) / count
+
+
+def pair_rating_label(value: float) -> str | None:
+    if value >= 1.5:
+        return "Love"
+    if value > 0:
+        return "Like"
+    if value < 0:
+        return "Not for me"
+    return None
+
+
 def add_missing_hashes(items: list[dict]) -> bool:
     changed = False
     for row in items:
@@ -93,12 +142,14 @@ def add_missing_hashes(items: list[dict]) -> bool:
 def as_item(row: dict) -> WardrobeItem:
     length = row.get("length", "cropped" if row.get("fit") == "cropped" else "regular")
     fit = "regular" if row.get("fit") == "cropped" else row["fit"]
+    sleeve_length = row.get("sleeve_length", "not applicable")
     return WardrobeItem(
         id=row["id"],
         name=row["name"],
         category=row["category"],
         fit=fit,
         length=length,
+        sleeve_length=sleeve_length,
         color_name=row["color_name"],
         rgb=tuple(row["rgb"]),
         image_path=row["image_path"],
@@ -128,6 +179,7 @@ def add_items(uploaded_files, defaults: dict) -> tuple[list[dict], list[str]]:
             "category": defaults["category"],
             "fit": defaults["fit"],
             "length": defaults["length"],
+            "sleeve_length": defaults["sleeve_length"],
             "color_name": closest_color_name(rgb),
             "rgb": list(rgb),
             "image_path": str(saved_path),
@@ -429,6 +481,23 @@ st.markdown(
         color: #111111 !important;
         border-color: #ff4b4b !important;
     }
+    div[data-testid="stButton"] button[kind="primary"],
+    div[data-testid="stButton"] button[kind="primary"] *,
+    button[kind="primary"],
+    button[kind="primary"] *,
+    button[data-testid="baseButton-primary"],
+    button[data-testid="baseButton-primary"] * {
+        background-color: #ff4b4b !important;
+        color: #ffffff !important;
+        border-color: #d73333 !important;
+    }
+    div[data-testid="stButton"] button[kind="primary"]:hover,
+    button[kind="primary"]:hover,
+    button[data-testid="baseButton-primary"]:hover {
+        background-color: #d73333 !important;
+        color: #ffffff !important;
+        border-color: #b92525 !important;
+    }
     </style>
     """,
     unsafe_allow_html=True,
@@ -450,12 +519,19 @@ with st.sidebar:
     default_category = st.selectbox("Item type for selected photos", CATEGORIES, index=0)
     default_fit = st.selectbox("Default fit", FITS, index=0)
     default_length = st.selectbox("Default length", LENGTHS, index=0)
+    default_sleeve_length = st.selectbox("Default sleeve length", SLEEVE_LENGTHS, index=0)
     default_notes = st.text_area("Notes for this upload batch", placeholder="Example: cotton tee, high waist, office, summer")
     if st.button("Add selected photos to wardrobe", type="primary", disabled=not uploaded):
         try:
             added_items, skipped_files = add_items(
                 uploaded,
-                {"category": default_category, "fit": default_fit, "length": default_length, "notes": default_notes},
+                {
+                    "category": default_category,
+                    "fit": default_fit,
+                    "length": default_length,
+                    "sleeve_length": default_sleeve_length,
+                    "notes": default_notes,
+                },
             )
         except Exception as error:
             st.error(f"Upload failed: {error}")
@@ -501,8 +577,15 @@ with tabs[0]:
     left, right = st.columns([1, 3])
     with left:
         occasion = st.selectbox("Occasion", OCCASIONS)
-        body_profile = st.selectbox("Body profile", ["thin"], help="More body profiles can be added later.")
         limit = st.slider("Suggestions", 3, 20, 8)
+        generate_outfits = st.button("Go", type="primary")
+
+        if generate_outfits:
+            st.session_state["outfit_preferences"] = {
+                "occasion": occasion,
+                "limit": limit,
+                "offset": 0,
+            }
 
     if not tops or not bottoms:
         if tops and not bottoms:
@@ -511,14 +594,33 @@ with tabs[0]:
             st.info("You have bottoms saved, but no tops yet. Choose 'top' before adding tops, or open the Wardrobe tab and change existing tops from bottom to top.")
         else:
             st.info("Add at least one top and one bottom to start generating outfit suggestions.")
+    elif not st.session_state.get("outfit_preferences"):
+        st.info("Choose your outfit preferences, then click Go.")
     else:
-        recommendations = recommend_outfits(items, body_profile=body_profile, occasion=occasion, limit=limit)
-        for rec in recommendations:
+        outfit_preferences = st.session_state["outfit_preferences"]
+        feedback = load_feedback()
+        refresh_cols = st.columns([1, 4])
+        with refresh_cols[0]:
+            if st.button("Refresh"):
+                outfit_preferences["offset"] = outfit_preferences.get("offset", 0) + outfit_preferences["limit"]
+                st.session_state["outfit_preferences"] = outfit_preferences
+                st.rerun()
+
+        recommendations = recommend_outfits(
+            items,
+            body_profile="thin",
+            occasion=outfit_preferences["occasion"],
+            limit=outfit_preferences["limit"],
+            offset=outfit_preferences.get("offset", 0),
+            feedback=feedback,
+        )
+        for index, rec in enumerate(recommendations):
             top = rec["top"]
             bottom = rec["bottom"]
+            top_sleeve_text = f" · {top.sleeve_length}" if top.sleeve_length != "not applicable" else ""
             cols = st.columns([1.1, 1.1, 2])
             with cols[0]:
-                st.image(top.image_path, caption=f"{top.name} · {top.fit} · {top.length} · {top.color_name}", width="stretch")
+                st.image(top.image_path, caption=f"{top.name} · {top.fit} · {top.length}{top_sleeve_text} · {top.color_name}", width="stretch")
             with cols[1]:
                 st.image(bottom.image_path, caption=f"{bottom.name} · {bottom.fit} · {bottom.length} · {bottom.color_name}", width="stretch")
             with cols[2]:
@@ -527,6 +629,23 @@ with tabs[0]:
                 for reason in rec["reasons"]:
                     st.write(f"- {reason}")
                 st.write("Styling note: your preferred cropped top with full-length relaxed pants gets a boost, because it balances a clean waistline with easy volume.")
+                current_rating = pair_rating_label(pair_rating_value(feedback, top, bottom))
+                if current_rating:
+                    st.caption(f"Your rating: {current_rating}")
+                rating_cols = st.columns(3)
+                rating_key = f"{top.id}-{bottom.id}-{outfit_preferences.get('offset', 0)}-{index}"
+                if rating_cols[0].button("Love", key=f"love-{rating_key}", type="primary" if current_rating == "Love" else "secondary"):
+                    rate_outfit(top, bottom, 2)
+                    st.success("Saved. Similar outfits will rank higher.")
+                    st.rerun()
+                if rating_cols[1].button("Like", key=f"like-{rating_key}", type="primary" if current_rating == "Like" else "secondary"):
+                    rate_outfit(top, bottom, 1)
+                    st.success("Saved. The app will remember this preference.")
+                    st.rerun()
+                if rating_cols[2].button("Not for me", key=f"dislike-{rating_key}", type="primary" if current_rating == "Not for me" else "secondary"):
+                    rate_outfit(top, bottom, -1)
+                    st.success("Saved. Similar outfits will rank lower.")
+                    st.rerun()
             st.divider()
 
 with tabs[1]:
@@ -586,7 +705,8 @@ with tabs[2]:
         gallery_cols = st.columns(4)
         for index, item in enumerate(items):
             with gallery_cols[index % 4]:
-                st.image(item.image_path, caption=f"{item.name} · {item.category} · {item.fit} · {item.length}", width="stretch")
+                sleeve_text = f" · {item.sleeve_length}" if item.category in TOP_CATEGORIES and item.sleeve_length != "not applicable" else ""
+                st.image(item.image_path, caption=f"{item.name} · {item.category} · {item.fit} · {item.length}{sleeve_text}", width="stretch")
 
         table = pd.DataFrame(
             [
@@ -595,6 +715,7 @@ with tabs[2]:
                     "category": item.category,
                     "fit": item.fit,
                     "length": item.length,
+                    "sleeve": item.sleeve_length,
                     "color": item.color_name,
                     "notes": item.notes,
                 }
@@ -613,6 +734,12 @@ with tabs[2]:
                     category = st.selectbox("Category", CATEGORIES, index=CATEGORIES.index(item.category) if item.category in CATEGORIES else 0, key=f"cat-{item.id}")
                     fit = st.selectbox("Fit", FITS, index=FITS.index(item.fit) if item.fit in FITS else 0, key=f"fit-{item.id}")
                     length = st.selectbox("Length", LENGTHS, index=LENGTHS.index(item.length) if item.length in LENGTHS else 0, key=f"length-{item.id}")
+                    sleeve_length = st.selectbox(
+                        "Sleeve length",
+                        SLEEVE_LENGTHS,
+                        index=SLEEVE_LENGTHS.index(item.sleeve_length) if item.sleeve_length in SLEEVE_LENGTHS else 0,
+                        key=f"sleeve-{item.id}",
+                    )
                     color = st.text_input("Color", item.color_name, key=f"color-{item.id}")
                     notes = st.text_area("Notes", item.notes, key=f"notes-{item.id}")
                     action_cols = st.columns(2)
@@ -622,6 +749,7 @@ with tabs[2]:
                             "category": category,
                             "fit": fit,
                             "length": length,
+                            "sleeve_length": sleeve_length,
                             "color_name": color,
                             "notes": notes,
                         }.items():
